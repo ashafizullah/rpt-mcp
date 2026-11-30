@@ -32,9 +32,11 @@ namespace RptMcp
             "set_formula", "delete_formula", "set_selection_formula", "add_parameter", "set_parameter", "delete_parameter",
             "add_group", "delete_group", "add_sort", "delete_sort", "add_running_total", "delete_running_total",
             "set_command_sql", "add_table", "set_datasource", "remove_table", "set_text", "set_text_with_fields", "set_object_props",
+            "set_table_link",
             "set_section_props", "add_section", "delete_section", "move_object", "set_page_setup", "add_subreport", "set_subreport_links",
             "add_text_object", "add_field_object", "delete_object",
-            "set_field_format", "set_condition_formula", "add_line", "add_box", "add_picture", "replace_picture"
+            "set_field_format", "set_condition_formula", "add_line", "add_box", "add_picture", "replace_picture",
+            "remove_table_field"
         };
 
         /// <summary>Runs several edit tools on one loaded document: one load, one backup, one save, all-or-nothing.</summary>
@@ -175,6 +177,12 @@ namespace RptMcp
             foreach (var item in ras.AllConditions())
                 foreach (var c in item.Value.Where(c => Uses(c.Value)))
                     usages.Add($"condition {item.Key}.{c.Key}");
+            // A link from the main report to a field of this table keeps the table alive.
+            // Only the side of the link that belongs to the scope being checked counts: the other
+            // side lives in the subreport, which has its own copy of the tables.
+            foreach (var (subName, link) in SubreportLinksUsing(main, null, null))
+                if (LinkUsesField(link, forms, sub != null))
+                    usages.Add($"subreport link {subName}: {link.MainReportFieldName} -> {link.SubreportFieldName}");
             foreach (DD.RunningTotalField rt in ras.DataDef.DataDefinition.RunningTotalFields)
                 if (!Is(rt.FormulaForm) && (Is(rt.SummarizedField?.FormulaForm) || Is(ConditionText(rt.EvaluateCondition)) || Is(ConditionText(rt.ResetCondition))
                                             || Uses(rt.EvaluateCondition as string) || Uses(rt.ResetCondition as string)))
@@ -360,8 +368,116 @@ namespace RptMcp
             nt.CommandText = (string)a["sql"];
             ApplyCredentials(nt.ConnectionInfo, logon);
             ras.Db.SetTableLocation(target, nt);
-            return new JObject { ["table"] = target.Alias, ["old_sql"] = old };
+
+            // SetTableLocation does not rebuild the field list of the model: the columns the old
+            // query returned stay in it, and a model that lists columns the new query does not
+            // return makes the report invalid ("Invalid database argument"). Purge them, so a
+            // command table can be narrowed (fewer columns = far less data over the wire).
+            var removed = PurgeStaleFields(nt, nt.CommandText, main, Sub(a), ras, (bool?)a["force"] ?? false);
+
+            var o = new JObject { ["table"] = target.Alias, ["old_sql"] = old };
+            if (removed.Count > 0) o["removed_fields"] = new JArray(removed);
+            return o;
         });
+
+        /// <summary>
+        /// Removes from the model of a command table the fields that the new query no longer
+        /// returns. Returns the names removed; empty when nothing had to be removed (or when the
+        /// column list of the query could not be read with certainty - then nothing is touched).
+        /// </summary>
+        private static List<string> PurgeStaleFields(DD.CommandTable table, string sql, E.ReportDocument main, string sub, Ras ras, bool force)
+        {
+            var removed = new List<string>();
+            var wanted = OutputColumns(sql);
+            if (wanted == null) return removed;          // the query could not be parsed: do not touch anything
+            var stale = table.DataFields.Cast<DD.ISCRField>()
+                           .Where(f => !wanted.Contains(f.Name))
+                           .Select(f => f.Name).ToList();
+            if (stale.Count == 0) return removed;
+
+            // A field that is still used cannot just disappear: the objects bound to it would break.
+            // Check each stale field on its own, so the message says which one blocks what.
+            var blocked = new List<string>();
+            var bound = new List<string>();
+            foreach (var name in stale)
+            {
+                var u = Usages(main, sub, ras, new[] { "{" + table.Alias + "." + name + "}" }, out var bo);
+                if (u.Count == 0) continue;
+                blocked.Add(name + " -> " + string.Join("; ", u.Distinct()));
+                bound.AddRange(bo);
+            }
+            if (blocked.Count > 0 && !force)
+                throw new ToolError($"The new query does not return these fields and they are still used: " +
+                                    $"{string.Join(" | ", blocked.Take(12))}{(blocked.Count > 12 ? " | ..." : "")}. " +
+                                    "Remove those usages first, or pass force=true (the field objects bound to them are deleted with it).");
+
+            foreach (var name in bound.Distinct())
+                ras.ReportDef.ReportObjectController.Remove(ras.Object(name));
+
+            foreach (var name in stale)
+            {
+                int idx = -1;
+                for (int i = 0; i < table.DataFields.Count; i++)
+                    if (Eq(((DD.ISCRField)table.DataFields[i]).Name, name)) { idx = i; break; }
+                if (idx < 0) continue;
+                table.DataFields.Remove(idx);
+                removed.Add(name);
+            }
+            return removed;
+        }
+
+        /// <summary>
+        /// The names of the columns a query returns, read from the SELECT list. Returns null when
+        /// the query cannot be read with certainty (then the caller must not remove anything).
+        /// </summary>
+        private static HashSet<string> OutputColumns(string sql)
+        {
+            if (string.IsNullOrWhiteSpace(sql)) return null;
+            int sel = sql.IndexOf("SELECT", StringComparison.OrdinalIgnoreCase);
+            if (sel < 0) return null;
+            int from = -1, depth = 0;
+            for (int i = sel + 6; i < sql.Length; i++)
+            {
+                char ch = sql[i];
+                if (ch == '(') depth++;
+                else if (ch == ')') depth--;
+                else if (depth == 0 && (ch == 'F' || ch == 'f') && sql.Substring(i).StartsWith("FROM", StringComparison.OrdinalIgnoreCase)
+                         && (i == 0 || !char.IsLetterOrDigit(sql[i - 1])))
+                { from = i; break; }
+            }
+            if (from < 0) return null;
+
+            var list = sql.Substring(sel + 6, from - sel - 6);
+            var items = new List<string>();
+            depth = 0; var cur = new System.Text.StringBuilder(); bool inStr = false;
+            for (int i = 0; i < list.Length; i++)
+            {
+                char ch = list[i];
+                if (ch == '\'') inStr = !inStr;
+                if (!inStr)
+                {
+                    if (ch == '(') depth++;
+                    else if (ch == ')') depth--;
+                    else if (ch == ',' && depth == 0) { items.Add(cur.ToString()); cur.Clear(); continue; }
+                }
+                cur.Append(ch);
+            }
+            if (cur.ToString().Trim().Length > 0) items.Add(cur.ToString());
+
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var raw in items)
+            {
+                var item = raw.Trim();
+                if (item.Length == 0) return null;
+                var m = System.Text.RegularExpressions.Regex.Match(item, @"\bAS\s+""?([A-Za-z_][A-Za-z0-9_]*)""?\s*$", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (m.Success) { names.Add(m.Groups[1].Value); continue; }
+                // no alias: a plain column reference keeps its own name
+                m = System.Text.RegularExpressions.Regex.Match(item, @"^\s*(?:[A-Za-z0-9_]+\.)?""?([A-Za-z_][A-Za-z0-9_]*)""?\s*$");
+                if (m.Success) { names.Add(m.Groups[1].Value); continue; }
+                return null;                              // unknown shape: do not remove anything
+            }
+            return names.Count > 0 ? names : null;
+        }
 
         private static JToken RemoveTable(JObject a) => Edit(a, main =>
         {
@@ -386,6 +502,22 @@ namespace RptMcp
             // Unlike formulas, Crystal refuses to drop a table while objects are bound to it, so delete them first.
             foreach (var name in removed.Values<string>())
                 ras.ReportDef.ReportObjectController.Remove(ras.Object(name));
+            // A link of the main report to a field of this table keeps it alive too: drop those links
+            // (and the hidden parameters behind them) when the caller forces the removal.
+            if (force)
+            {
+                // Only the links that use a field of THIS table are dropped, and on the side that
+                // belongs to the scope being changed: the link's main side belongs to the main
+                // report and its subreport side to the subreport, and both can name the same
+                // table (each subreport has its own copy). Dropping a live link because the main
+                // side names the same field would break the subreport that uses it.
+                bool subScope = !string.IsNullOrWhiteSpace(Sub(a));
+                foreach (var grp in SubreportLinksUsing(main, null, null).GroupBy(x => x.Subreport))
+                {
+                    var drop = grp.Where(x => LinkUsesField(x.Link, forms, subScope)).Select(x => x.Link).ToList();
+                    if (drop.Count > 0) DropSubreportLinks(main, grp.Key, drop);
+                }
+            }
             try
             {
                 ras.Db.RemoveTable(table.Alias);
@@ -1176,6 +1308,37 @@ namespace RptMcp
         {
             var ras = Ras.For(main, Sub(a));
             var obj = ras.Object((string)a["object"]);
+            // A subreport object is never removed: Crystal crashes natively (exit 116) while the
+            // document is closed after a subreport object goes away (AccessViolationException in
+            // ReportClientDocument.Close), and the crash happens after the file was saved, so the
+            // report on disk is left in a state the designer then has to repair. Instead the
+            // subreport is EMPTIED: its selection, groups, sorts, formulas, objects and tables go
+            // away, so it prints nothing and its queries are no longer run, and the object stays as
+            // a harmless placeholder.
+            if (obj is RD.SubreportObject so && !string.IsNullOrEmpty(so.SubreportName))
+            {
+                JArray emptied = new JArray();
+                string note = null;
+                try
+                {
+                    var res = EmptySubreport(main, so.SubreportName);
+                    emptied = (JArray)res["removed"];
+                    var failed = (JArray)res["failed"];
+                    if (failed.Count > 0) note = "Some tables of the subreport could not be dropped: " + string.Join(" | ", failed.Select(x => x.ToString()));
+                }
+                catch (Exception ex) { note = "The subreport could not be emptied (" + ex.Message + ")."; }
+                var o = new JObject
+                {
+                    ["object"] = obj.Name,
+                    ["action"] = "emptied",
+                    ["removed_tables"] = emptied,
+                    ["note"] = "A subreport object cannot be removed safely (Crystal crashes when the report is closed), so the subreport was emptied instead: it prints nothing and its queries are no longer run.",
+                };
+                if (note != null)
+                    o["warning"] = note + " To empty it completely, delete its objects (delete_object), its groups (delete_group), its running totals " +
+                                     "(delete_running_total), its formulas (delete_formula) and finally its tables (remove_table).";
+                return o;
+            }
             ras.ReportDef.ReportObjectController.Remove(obj);
             return new JObject { ["object"] = obj.Name, ["action"] = "deleted" };
         });

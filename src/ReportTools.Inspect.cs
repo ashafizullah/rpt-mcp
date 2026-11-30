@@ -119,6 +119,19 @@ namespace RptMcp
 
             // Conditional formulas are only reachable through RAS.
             var ras = Ras.For(main, sub);
+            // The evaluate/reset conditions of a running total are only reachable through RAS, and
+            // they matter: a condition that names a field of a table keeps that table alive.
+            var runningDetails = new JObject(ras.DataDef.DataDefinition.RunningTotalFields.Cast<DD.RunningTotalField>()
+                .Select(rt => new JProperty(rt.Name, new JObject
+                {
+                    ["field"] = rt.SummarizedField?.FormulaForm,
+                    ["operation"] = rt.Operation.ToString(),
+                    ["evaluate"] = rt.EvaluateConditionType.ToString(),
+                    ["evaluate_on"] = rt.EvaluateCondition as string ?? (rt.EvaluateCondition as DD.ISCRField)?.FormulaForm,
+                    ["reset"] = rt.ResetConditionType.ToString(),
+                    ["reset_on"] = rt.ResetCondition as string ?? (rt.ResetCondition as DD.ISCRField)?.FormulaForm,
+                })));
+            if (runningDetails.Count > 0) o["running_totals_detail"] = runningDetails;
             var conditions = ras.AllConditions();
             var formats = objects
                 ? ras.Objects().OfType<RD.FieldObject>().ToDictionary(f => f.Name, f => FormatText(f.FieldFormat, f.FieldValueType.ToString()), StringComparer.OrdinalIgnoreCase)

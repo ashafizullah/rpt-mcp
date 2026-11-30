@@ -155,14 +155,19 @@ namespace RptMcp
                 AddRunningTotal);
 
             r.Add("delete_running_total",
-                "Delete a running total (and the formula add_field_object made to show it). Refused while it is used anywhere, unless force=true.",
+                "Delete a running total (and the formula add_field_object made to show it). Refused while it is used anywhere, unless force=true. " +
+                "A running total in use cannot be deleted: Crystal refuses (\"El campo está en uso\"). To replace one, first take the field out of " +
+                "the objects that show it (set_text on a text object that embeds it, delete_object on a field object bound to it), then delete it and " +
+                "add it again with add_running_total - it cannot be changed in place, the runtime's Modify leaves the report unsaveable.",
                 Schema(PathArg, Req("name", "string", "Running total name."),
                        Opt("force", "boolean", "Delete anyway; objects showing it are deleted too."), SubArg, OutArg),
                 DeleteRunningTotal);
 
             // ---------- database ----------
             r.Add("set_command_sql",
-                "Replace the SQL text of a SQL Command table. Crystal validates the SQL against the database, so a working connection is usually required.",
+                "Replace the SQL text of a SQL Command table. Crystal validates the SQL against the database, so a working connection is usually required. " +
+                "The columns the new query no longer returns are purged from the model of the table (they are reported in `removed_fields`, and the change " +
+                "is refused when one of them is still in use, unless force=true).",
                 Schema(new[] { PathArg, Req("sql", "string", "New SQL text."),
                                Opt("table", "string", "Command alias (default: the first command table)."), SubArg, OutArg }
                        .Concat(LogonArgs("used to validate the SQL")).ToArray()),
@@ -453,7 +458,10 @@ namespace RptMcp
                        SubArg, OutArg),
                 ReplacePicture);
 
-            r.Add("delete_object", "Delete a report object (text, field, line, box, picture, subreport...).",
+            r.Add("delete_object", "Delete a report object (text, field, line, box, picture...). " +
+                "A SUBREPORT object is not deleted but emptied: Crystal crashes when the report is closed after one goes away " +
+                "(AccessViolationException), so its selection, groups, sorts, formulas, objects and tables are removed instead - " +
+                "it prints nothing and its queries are no longer run, and the object stays as a placeholder.",
                 Schema(PathArg, Req("object", "string", "Object name."), SubArg, OutArg),
                 DeleteObject);
 
