@@ -37,9 +37,18 @@ namespace RptMcp
                        ?? throw new ToolError("This Crystal Reports runtime does not support running totals (no RunningTotalFieldController).");
             var controller = prop.GetValue(DataDef);
             // The property type is the coclass interface; the methods live on the interfaces it inherits.
-            var m = new[] { prop.PropertyType }.Concat(prop.PropertyType.GetInterfaces()).Select(t => t.GetMethod(method)).FirstOrDefault(x => x != null)
-                    ?? throw new ToolError($"The running total controller has no {method} method in this Crystal Reports runtime.");
+            var types = new[] { prop.PropertyType }.Concat(prop.PropertyType.GetInterfaces());
+            var m = types.Select(t => t.GetMethod(method)).FirstOrDefault(x => x != null);
+            if (m == null)
+                throw new ToolError($"The running total controller has no {method} method in this Crystal Reports runtime. " +
+                                    $"Available: {string.Join(", ", types.SelectMany(t => t.GetMethods()).Where(x => x.DeclaringType != typeof(object)).Select(x => x.Name).Distinct().OrderBy(x => x))}.");
             try { return m.Invoke(controller, args); }
+            catch (System.Reflection.TargetParameterCountException)
+            {
+                throw new ToolError($"The running total controller's {method} takes {m.GetParameters().Length} argument(s) " +
+                                    $"({string.Join(", ", m.GetParameters().Select(pp => pp.ParameterType.Name + " " + pp.Name))}), not {args.Length}. " +
+                                    $"Available: {string.Join(", ", types.SelectMany(t => t.GetMethods()).Where(x => x.DeclaringType != typeof(object)).Select(x => x.Name + "/" + x.GetParameters().Length).Distinct().OrderBy(x => x))}.");
+            }
             catch (System.Reflection.TargetInvocationException ex) when (ex.InnerException != null)
             {
                 System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
